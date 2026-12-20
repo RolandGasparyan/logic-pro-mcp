@@ -13,6 +13,7 @@ import os
 import select
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,8 @@ def send(proc: subprocess.Popen[str], request: dict[str, Any], timeout_sec: floa
 
 
 def tool_payload(response: dict[str, Any]) -> Any:
+    if response.get("error"):
+        return {"error": True, "content": response.get("error")}
     result = response.get("result") or {}
     if result.get("isError"):
         return {"error": True, "content": result.get("content")}
@@ -116,6 +119,40 @@ def first_ok(results: list[Any]) -> Any:
         if not (isinstance(out, dict) and out.get("error")):
             return out
     return results[-1] if results else {"error": True, "content": "no attempts"}
+
+
+def tool_call_succeeded(out: Any) -> bool:
+    return not (isinstance(out, dict) and out.get("error"))
+
+
+def project_matches_kariq(info: Any) -> bool:
+    if not isinstance(info, dict):
+        return False
+    name = str(info.get("name") or info.get("project") or info.get("title") or "").lower()
+    if PROJECT_NAME.lower() in name:
+        return True
+    nested = info.get("project")
+    if isinstance(nested, dict):
+        nested_name = str(nested.get("name") or nested.get("title") or "").lower()
+        if PROJECT_NAME.lower() in nested_name:
+            return True
+    return False
+
+
+def drain_stderr(proc: subprocess.Popen[str]) -> threading.Thread:
+    if proc.stderr is None:
+        return threading.Thread(target=lambda: None)
+
+    def _drain() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            line = line.rstrip("\n")
+            if line:
+                print(f"[ace-mcp] {line}", file=sys.stderr)
+
+    thread = threading.Thread(target=_drain, name="ace-mcp-stderr", daemon=True)
+    thread.start()
+    return thread
 
 
 def ensure_bridge_cli(cli: Path) -> str:
@@ -233,6 +270,11 @@ def main() -> int:
         default=str(Path.home() / "Music" / "ACE Studio" / "KARIQ"),
     )
     parser.add_argument("--tempo", type=float, default=None, help="BPM to apply if a tempo tool exists")
+    parser.add_argument(
+        "--allow-import-into-open-project",
+        action="store_true",
+        help="Import into whichever ACE project is already open (unsafe if another project is loaded)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -273,6 +315,7 @@ def main() -> int:
         bufsize=1,
         env=os.environ.copy(),
     )
+    drain_stderr(proc)
     rid = [0]
     imported = 0
     try:
@@ -325,6 +368,7 @@ def main() -> int:
         project_info = pick_tool(tools, "project_info", "get_project", "app_status", "project_get")
         track_list = pick_tool(tools, "track_list", "list_tracks", "tracks_list", "get_tracks")
 
+        kariq_project_ready = False
         if new_project:
             print(f"==> {new_project} {PROJECT_NAME}")
             for payload in (
@@ -335,11 +379,27 @@ def main() -> int:
             ):
                 out = call_tool(proc, rid, new_project, payload, args.timeout_sec)
                 print(out)
-                if not (isinstance(out, dict) and out.get("error")):
+                if tool_call_succeeded(out):
+                    kariq_project_ready = True
                     break
-        else:
-            print("WARN: no new-project MCP tool; importing into the open ACE project")
-            print("      (do not overwrite Acid Track v4 — save-as KARIQ before continuing if needed)")
+        if project_info and not kariq_project_ready:
+            info_out = call_tool(proc, rid, project_info, {}, args.timeout_sec)
+            print(info_out)
+            if project_matches_kariq(info_out):
+                kariq_project_ready = True
+        if not kariq_project_ready:
+            if not args.allow_import_into_open_project:
+                print(
+                    "ERROR: Could not create or verify a dedicated KARIQ ACE project. "
+                    "Refusing to import into an unrelated open project. "
+                    "Pass --allow-import-into-open-project only if you intend to import into the current project.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                "WARN: importing into the open ACE project (--allow-import-into-open-project)",
+                file=sys.stderr,
+            )
 
         if args.tempo and set_tempo:
             print(f"==> {set_tempo} {args.tempo}")
@@ -351,7 +411,7 @@ def main() -> int:
             ):
                 out = call_tool(proc, rid, set_tempo, payload, args.timeout_sec)
                 print(out)
-                if not (isinstance(out, dict) and out.get("error")):
+                if tool_call_succeeded(out):
                     break
         elif args.tempo:
             cli_try(Path(args.cli), ["transport", "set-tempo", str(args.tempo)])
@@ -361,7 +421,7 @@ def main() -> int:
             for path in audio + midi:
                 print(f"==> import {path.name}")
                 out = import_via_mcp(proc, rid, import_file, path, args.timeout_sec)
-                if not (isinstance(out, dict) and out.get("error")):
+                if tool_call_succeeded(out):
                     imported += 1
                 else:
                     if try_cli_import(Path(args.cli), path):
@@ -399,7 +459,7 @@ def main() -> int:
             ):
                 out = call_tool(proc, rid, save_project, payload, args.timeout_sec)
                 print(out)
-                if not (isinstance(out, dict) and out.get("error")):
+                if tool_call_succeeded(out):
                     break
         else:
             try_cli_save(Path(args.cli), save_dir)
